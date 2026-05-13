@@ -1,13 +1,20 @@
 import * as THREE from "three";
 import { Enemy } from "./Enemy";
-import type { Player } from "./Player";
+import type { Player, WeaponType } from "./Player";
 import type { Map as GameMap } from "./Map";
 import { BulletTracer } from "./BulletTracer";
 
 const ENEMY_HEIGHT = 2.0;
 
+const ENEMY_WEAPON_POOL: WeaponType[] = ["ar", "smg", "sniper", "shotgun", "pistol", "ar", "smg", "ar"];
+
+function randomEnemyWeapon(): WeaponType {
+  return ENEMY_WEAPON_POOL[Math.floor(Math.random() * ENEMY_WEAPON_POOL.length)];
+}
+
 export class EnemyManager {
   enemies: Enemy[] = [];
+  private enemyWeapons = new globalThis.Map<Enemy, WeaponType>();
   private scene: THREE.Scene;
   private player: Player;
   private map: GameMap;
@@ -25,6 +32,7 @@ export class EnemyManager {
   onKillDetails: ((headshot: boolean) => void) | null = null;
   onAssist: ((major: boolean) => void) | null = null;
   onPlayerHit: ((enemyPos: THREE.Vector3) => void) | null = null;
+  onEnemyKilled: ((pos: THREE.Vector3, weaponType: WeaponType) => void) | null = null;
 
   constructor(scene: THREE.Scene, player: Player, map: GameMap) {
     this.scene = scene;
@@ -52,6 +60,7 @@ export class EnemyManager {
       const enemy = new Enemy(pos, patrol);
       enemy.setDifficulty(this.wave);
       this.enemies.push(enemy);
+      this.enemyWeapons.set(enemy, randomEnemyWeapon());
       this.scene.add(enemy.mesh);
     }
   }
@@ -191,8 +200,11 @@ export class EnemyManager {
       if (killed) {
         this.totalKills++;
         this.player.kills++;
+        const droppedWeapon = this.enemyWeapons.get(hitEnemy) ?? "ar";
+        this.enemyWeapons.delete(hitEnemy);
         this.damageByPlayer.delete(hitEnemy);
         this.onKillDetails?.(headShot);
+        this.onEnemyKilled?.(hitEnemy.position.clone(), droppedWeapon);
       } else {
         this.damageByPlayer.set(hitEnemy, prevDamage + damage);
       }

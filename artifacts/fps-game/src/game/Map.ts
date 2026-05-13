@@ -201,7 +201,7 @@ export class Map {
           .map(m => new THREE.Box3().setFromObject(m))
           .filter(b => {
             const sz = b.getSize(new THREE.Vector3());
-            return (sz.x > 1 || sz.z > 1) && sz.y > 0.4 && sz.x < 100 && sz.z < 100;
+            return (sz.x > 0.5 || sz.z > 0.5) && sz.y > 0.3 && sz.x < 400 && sz.z < 400;
           })
           .map(b => ({
             x: (b.min.x + b.max.x) / 2,

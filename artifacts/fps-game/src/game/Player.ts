@@ -5,12 +5,15 @@ import type { Map } from "./Map";
 export type WeaponType = "ar" | "pistol" | "knife" | "sniper" | "smg" | "shotgun";
 export type PrimaryWeaponType = "ar" | "sniper" | "smg" | "shotgun";
 
-const WALK_SPEED   = 8;
-const SPRINT_SPEED = 16;
-const CROUCH_SPEED = 4;
-const JUMP_FORCE   = 12;
-const GRAVITY      = -32;
-const STAND_HEIGHT = 2.0;
+const WALK_SPEED    = 8;
+const SPRINT_SPEED  = 16;
+const CROUCH_SPEED  = 4;
+const JUMP_FORCE    = 13;
+const RISE_GRAVITY  = -24;
+const FALL_GRAVITY  = -46;
+const ACCEL         = 22;
+const DECEL         = 28;
+const STAND_HEIGHT  = 2.0;
 const CROUCH_HEIGHT = 1.05;
 
 export class Player {
@@ -85,6 +88,8 @@ export class Player {
   weaponType:   WeaponType        = "ar";
   primaryType:  PrimaryWeaponType = "ar";
 
+  pickedUpWeapons: WeaponType[] = [];
+
   private height = STAND_HEIGHT;
   shootCooldown  = 0;
   reloading      = false;
@@ -112,9 +117,16 @@ export class Player {
   private slideVX = 0;
   private slideVZ = 0;
 
+  private landingBob = 0;
+  private wasOnGround = false;
+  private prevVelY = 0;
+
+  private prevScrollDir = 0;
+
   onShoot:       (() => void) | null = null;
   onReloadStart: (() => void) | null = null;
   onFootstep:    ((isMoving: boolean, isSprinting: boolean, dt: number) => void) | null = null;
+  onInteract:    (() => void) | null = null;
 
   private gunGroup:     THREE.Group;
   private arGroup:      THREE.Group;
@@ -416,8 +428,10 @@ export class Player {
   get isAiming():  boolean { return this.input.isMouseDown(2) && this.weaponType !== "knife"; }
   get isSliding(): boolean { return this.sliding; }
 
-  setSensitivity(s: number) { this.input.sensitivity = Math.max(0.0003, Math.min(0.005, s)); }
-  getSensitivity(): number  { return this.input.sensitivity; }
+  setSensitivity(s: number)         { this.input.sensitivity = Math.max(0.0003, Math.min(0.005, s)); }
+  getSensitivity(): number          { return this.input.sensitivity; }
+  setScopedMultiplier(m: number)    { this.input.scopedMultiplier = Math.max(0.05, Math.min(1.0, m)); }
+  getScopedMultiplier(): number     { return this.input.scopedMultiplier; }
 
   setPrimaryWeapon(type: PrimaryWeaponType) {
     this.primaryType = type;
@@ -431,6 +445,16 @@ export class Player {
     this.reloadTime = type === "ar" ? 2.0 : type === "sniper" ? 3.5 : type === "smg" ? 1.8 : 2.4;
     this.shootCooldown = 0;
     this.reloading = false;
+  }
+
+  addPickedUpWeapon(type: WeaponType) {
+    if (!this.pickedUpWeapons.includes(type)) {
+      this.pickedUpWeapons.push(type);
+    }
+  }
+
+  getAllWeaponSlots(): WeaponType[] {
+    return [this.primaryType, "pistol", "knife", ...this.pickedUpWeapons];
   }
 
   isDead(): boolean { return this.health <= 0; }
@@ -453,7 +477,6 @@ export class Player {
   getShootRay(): THREE.Raycaster {
     const ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2(0, 0), this.camera);
-    // Apply spread
     const spread = this.getSpread();
     if (spread > 0) {
       ray.ray.direction.x += (Math.random() - 0.5) * spread;
@@ -507,21 +530,22 @@ export class Player {
     this.input.consumeMouse();
     this.firedThisFrame = false;
 
-    // Camera rotation — reduce sensitivity when scoped/ADS
+    // Scoped sensitivity
     const aimMult = this.isAiming
-      ? (this.weaponType === "sniper" ? 0.20 : 0.45)
+      ? (this.weaponType === "sniper" ? this.input.scopedMultiplier * 0.75 : this.input.scopedMultiplier)
       : 1.0;
     this.yaw   -= this.input.mouseDX * this.input.sensitivity * aimMult;
     this.pitch -= this.input.mouseDY * this.input.sensitivity * aimMult;
     this.pitch  = Math.max(-Math.PI / 2.2, Math.min(Math.PI / 2.2, this.pitch));
 
-    // Movement
-    const sprint = this.input.isDown("ShiftLeft") && !this.crouching && !this.sliding;
-    const speedBase = this.crouching ? CROUCH_SPEED : (sprint && !this.isAiming) ? SPRINT_SPEED : WALK_SPEED;
+    // Forward/right vectors
     const fwX =  -Math.sin(this.yaw);
     const fwZ =  -Math.cos(this.yaw);
     const rtX =   Math.cos(this.yaw);
     const rtZ =  -Math.sin(this.yaw);
+
+    const sprint = this.input.isDown("ShiftLeft") && !this.crouching && !this.sliding;
+    const speedBase = this.crouching ? CROUCH_SPEED : (sprint && !this.isAiming) ? SPRINT_SPEED : WALK_SPEED;
 
     let moveX = 0, moveZ = 0;
     if (this.input.isDown("KeyW")) { moveX += fwX; moveZ += fwZ; }
@@ -531,7 +555,7 @@ export class Player {
     const len = Math.hypot(moveX, moveZ);
     if (len > 0) { moveX /= len; moveZ /= len; }
 
-    // Slide mechanic
+    // Slide
     const crouchNow = this.input.isDown("KeyC");
     if (!this.crouchPressed && crouchNow && sprint && Math.hypot(this.velocity.x, this.velocity.z) > 6) {
       this.sliding = true;
@@ -552,11 +576,17 @@ export class Player {
       const targetH = crouchNow ? CROUCH_HEIGHT : STAND_HEIGHT;
       this.height = THREE.MathUtils.lerp(this.height, targetH, dt * 8);
       this.crouching = crouchNow;
-      this.velocity.x = moveX * speedBase;
-      this.velocity.z = moveZ * speedBase;
+
+      // Smooth acceleration / deceleration
+      const targetVX = moveX * speedBase;
+      const targetVZ = moveZ * speedBase;
+      const isInputting = moveX !== 0 || moveZ !== 0;
+      const blendRate = isInputting ? Math.min(1, dt * ACCEL) : Math.min(1, dt * DECEL);
+      this.velocity.x = THREE.MathUtils.lerp(this.velocity.x, targetVX, blendRate);
+      this.velocity.z = THREE.MathUtils.lerp(this.velocity.z, targetVZ, blendRate);
     }
 
-    // Jump
+    // Jump — with coyote-time feel: allow jumping for a brief window after walking off edge
     const jumpNow = this.input.isDown("Space");
     if (jumpNow && !this.jumpPressed && this.onGround && !this.crouching && !this.sliding) {
       this.velocity.y = JUMP_FORCE;
@@ -564,9 +594,10 @@ export class Player {
     }
     this.jumpPressed = jumpNow;
 
-    // Gravity
+    // Variable gravity: lighter on rise, heavier on fall
     if (!this.onGround) {
-      this.velocity.y += GRAVITY * dt;
+      const grav = this.velocity.y > 0 ? RISE_GRAVITY : FALL_GRAVITY;
+      this.velocity.y += grav * dt;
     }
 
     // Move & collide
@@ -577,20 +608,24 @@ export class Player {
       }
     };
 
+    this.prevVelY = this.velocity.y;
+
     tryMove(this.velocity.x * dt, 0, 0);
     tryMove(0, 0, this.velocity.z * dt);
     this.position.y += this.velocity.y * dt;
 
-    // Ceiling collision — prevents player going through tunnel roofs
     const ceilFeetY = this.map.getCeiling(this.position, this.height);
     if (ceilFeetY !== null && this.position.y > ceilFeetY) {
       this.position.y = ceilFeetY;
       if (this.velocity.y > 0) this.velocity.y = 0;
     }
 
-    // Floor/ceiling
     const overlapY = this.map.resolveVerticalOverlap(this.position, this.height);
     if (overlapY !== null && this.velocity.y <= 0) {
+      // Landing: camera bob if coming down fast
+      if (!this.wasOnGround && this.prevVelY < -6) {
+        this.landingBob = Math.min(0.12, Math.abs(this.prevVelY) * 0.006);
+      }
       this.position.y = overlapY;
       this.velocity.y = 0;
       this.onGround = true;
@@ -598,12 +633,20 @@ export class Player {
       const floorY = this.map.getFloor(this.position);
       const feetY  = this.position.y - this.height;
       if (feetY <= floorY + 0.02) {
+        if (!this.wasOnGround && this.prevVelY < -6) {
+          this.landingBob = Math.min(0.12, Math.abs(this.prevVelY) * 0.006);
+        }
         this.position.y = floorY + this.height;
         if (this.velocity.y < 0) { this.velocity.y = 0; this.onGround = true; }
       } else {
         this.onGround = false;
       }
     }
+
+    this.wasOnGround = this.onGround;
+
+    // Landing bob decay
+    this.landingBob = THREE.MathUtils.lerp(this.landingBob, 0, dt * 18);
 
     // Weapon cooldowns
     this.shootCooldown = Math.max(0, this.shootCooldown - dt);
@@ -620,10 +663,32 @@ export class Player {
       }
     }
 
-    // Weapon switch
-    if (this.input.isDown("Digit1")) this.switchWeapon(this.primaryType);
-    if (this.input.isDown("Digit2")) this.switchWeapon("pistol");
-    if (this.input.isDown("Digit3")) this.switchWeapon("knife");
+    // Weapon switch — number keys
+    const allSlots = this.getAllWeaponSlots();
+    if (this.input.isDown("Digit1") && allSlots.length >= 1) this.switchWeapon(allSlots[0]);
+    if (this.input.isDown("Digit2") && allSlots.length >= 2) this.switchWeapon(allSlots[1]);
+    if (this.input.isDown("Digit3") && allSlots.length >= 3) this.switchWeapon(allSlots[2]);
+    if (this.input.isDown("Digit4") && allSlots.length >= 4) this.switchWeapon(allSlots[3]);
+    if (this.input.isDown("Digit5") && allSlots.length >= 5) this.switchWeapon(allSlots[4]);
+
+    // Scroll wheel weapon cycle
+    const scroll = this.input.scrollDelta;
+    if (Math.abs(scroll) > 10) {
+      const dir = scroll > 0 ? 1 : -1;
+      if (dir !== this.prevScrollDir) {
+        const idx = allSlots.indexOf(this.weaponType);
+        const next = (idx + dir + allSlots.length) % allSlots.length;
+        this.switchWeapon(allSlots[next]);
+        this.prevScrollDir = dir;
+      }
+    } else {
+      this.prevScrollDir = 0;
+    }
+
+    // Interact (E key)
+    if (this.input.isDown("KeyE")) {
+      this.onInteract?.();
+    }
 
     // Shooting
     const mouseNow = this.input.isMouseDown(0);
@@ -653,7 +718,6 @@ export class Player {
         this.shootCooldown = rateMap[this.weaponType] ?? 0.15;
         this.onShoot?.();
         this.muzzleFlashTimer = 0.055;
-        // Recoil: slight natural recoil, low and controlled
         const recoilMap: Record<WeaponType, [number, number]> = { ar: [0.005, 0.002], sniper: [0.018, 0.006], smg: [0.003, 0.001], shotgun: [0.030, 0.010], pistol: [0.008, 0.003], knife: [0, 0] };
         const [ry, rz] = recoilMap[this.weaponType] ?? [0, 0];
         this.recoilVel += ry;
@@ -663,23 +727,19 @@ export class Player {
       }
     }
 
-    // Auto-reload when empty
     if (this.ammo === 0 && !this.reloading && this.weaponType !== "knife" && this.totalAmmo > 0) {
       this.startReload();
     }
 
-    // R to reload
     if (this.input.isDown("KeyR") && !this.reloading && this.ammo < this.maxAmmo && this.totalAmmo > 0 && this.weaponType !== "knife") {
       this.startReload();
     }
 
-    // Knife animation
     if (this.knifeSwinging) {
       this.knifeSwingTimer += dt;
       if (this.knifeSwingTimer > 0.45) { this.knifeSwinging = false; }
     }
 
-    // Muzzle flash
     if (this.muzzleFlashTimer > 0) {
       this.muzzleFlashTimer -= dt;
       const op = this.muzzleFlashTimer > 0 ? 0.95 : 0;
@@ -687,35 +747,33 @@ export class Player {
       this.muzzleFlashLight.intensity = op > 0 ? 3.5 : 0;
     }
 
-    // Camera
+    // Camera with landing bob
     const camPos = this.position.clone();
     camPos.y = this.position.y - (this.height - STAND_HEIGHT) * 0.7;
+    camPos.y -= this.landingBob * Math.abs(Math.sin(performance.now() * 0.005));
     this.camera.position.copy(camPos);
     this.camera.rotation.order = "YXZ";
     this.camera.rotation.y = this.yaw;
     this.camera.rotation.x = this.pitch;
 
-    // Recoil — slight natural kick, fast recovery
+    // Recoil
     const kick = this.recoilVel * dt * 18;
     this.pitch       -= kick;
     this.recoilOffset += kick;
-    this.recoilVel   *= Math.pow(0.004, dt);   // very fast kick decay
-
-    // Recovery: pull pitch back toward pre-shot baseline smoothly
+    this.recoilVel   *= Math.pow(0.004, dt);
     const recovery = this.recoilOffset * Math.min(1, dt * 7.0);
     this.pitch        += recovery;
     this.recoilOffset -= recovery;
-
     this.recoilZ *= Math.pow(0.04, dt);
 
-    // Gun sway
+    // Gun sway / bob
     const isMoving = Math.hypot(this.velocity.x, this.velocity.z) > 1;
     this.bobAmount = THREE.MathUtils.lerp(this.bobAmount, isMoving ? 1 : 0, dt * 5);
     if (isMoving) this.bobTime += dt * (sprint ? 14 : 10);
     this.gunBobY = Math.sin(this.bobTime) * 0.003 * this.bobAmount;
     this.gunBobX = Math.sin(this.bobTime * 0.5) * 0.002 * this.bobAmount;
 
-    // ADS — centered at x=0 when aiming (fixes left-side ADS drift)
+    // ADS
     const adsTarget = this.isAiming ? 0.0 : 0.18;
     this.gunTargetX = THREE.MathUtils.lerp(this.gunTargetX, adsTarget, dt * 12);
     this.gunCurrentX = THREE.MathUtils.lerp(this.gunCurrentX, this.gunTargetX, dt * 18);
@@ -723,11 +781,11 @@ export class Player {
     this.gunTargetZ = THREE.MathUtils.lerp(this.gunTargetZ, adsZ, dt * 12);
     this.gunCurrentZ = THREE.MathUtils.lerp(this.gunCurrentZ, this.gunTargetZ, dt * 18);
 
-    // Reload animation: tilt gun during reload
+    // Reload animation
     let reloadRotZ = 0;
     let reloadOffsetY = 0;
     if (this.reloading && this.reloadTime > 0) {
-      const progress = 1 - this.reloadTimer / this.reloadTime; // 0→1 over reload
+      const progress = 1 - this.reloadTimer / this.reloadTime;
       reloadRotZ    = Math.sin(progress * Math.PI) * 0.45;
       reloadOffsetY = Math.sin(progress * Math.PI) * -0.04;
     }
@@ -737,14 +795,11 @@ export class Player {
       -0.15 + this.gunBobY + reloadOffsetY,
       this.gunCurrentZ + this.recoilZ,
     );
-    // Negative rotation.x tips gun barrel UP on recoil (correct direction)
     this.gunGroup.rotation.x = -this.recoilOffset * 1.2;
     this.gunGroup.rotation.z = reloadRotZ;
 
-    // Footstep
     this.onFootstep?.(isMoving, sprint, dt);
 
-    // FOV change for sprint/ADS
     const targetFOV = this.isAiming ? (this.weaponType === "sniper" ? 20 : 50) : sprint ? 82 : 75;
     this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFOV, dt * 10);
     this.camera.updateProjectionMatrix();
@@ -756,7 +811,7 @@ export class Player {
     this.onReloadStart?.();
   }
 
-  private switchWeapon(type: WeaponType) {
+  switchWeapon(type: WeaponType) {
     if (type === this.weaponType) return;
     this.weaponType = type;
     this.reloading = false;

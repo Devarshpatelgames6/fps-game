@@ -11,7 +11,8 @@ import { BulletTracer } from "./BulletTracer";
 import { HUD } from "./HUD";
 import { AudioManager } from "./AudioManager";
 import { PickupManager } from "./PickupManager";
-import type { PrimaryWeaponType } from "./Player";
+import { WeaponDropManager } from "./WeaponDropManager";
+import type { PrimaryWeaponType, WeaponType } from "./Player";
 
 export class Engine {
   private renderer: THREE.WebGLRenderer;
@@ -27,6 +28,7 @@ export class Engine {
   private hud: HUD;
   private audio: AudioManager;
   private pickups: PickupManager;
+  private weaponDrops: WeaponDropManager;
   private running = false;
   private animFrameId = 0;
   private canvas: HTMLCanvasElement;
@@ -36,7 +38,9 @@ export class Engine {
   private _fpsAccum = 0;
   getFPS(): number { return this._fps; }
 
-  // UI callbacks
+  private interactPressed = false;
+  private nearbyDrop = false;
+
   onKill:            ((totalKills: number, headshot: boolean) => void) | null = null;
   onPickup:          ((type: "health" | "ammo") => void) | null = null;
   onPauseRequested:  (() => void) | null = null;
@@ -46,9 +50,10 @@ export class Engine {
   onMultiKill:       ((count: number) => void) | null = null;
   onAssist:          ((major: boolean) => void) | null = null;
   onChatToggle:      (() => void) | null = null;
+  onWeaponPickup:    ((type: WeaponType) => void) | null = null;
+  onNearbyDrop:      ((has: boolean) => void) | null = null;
 
   private prevKills = 0;
-
   private multiKillQueue: number[] = [];
   private readonly MULTI_KILL_WINDOW = 2.5;
 
@@ -86,12 +91,26 @@ export class Engine {
     this.enemyManager = new EnemyManager(this.scene, this.player, this.gameMap);
     this.enemyManager.setTracer(this.bulletTracer);
     this.pickups      = new PickupManager(this.scene);
+    this.weaponDrops  = new WeaponDropManager(this.scene);
     this.hud.setPlayer(this.player);
     this.hud.setEnemyManager(this.enemyManager);
 
     this.player.onShoot       = () => this.audio.playGunshot();
     this.player.onReloadStart = () => this.audio.playReload();
     this.player.onFootstep    = (moving, sprinting, dt) => this.audio.updateFootsteps(dt, moving, sprinting);
+
+    this.player.onInteract = () => {
+      if (!this.interactPressed) {
+        this.interactPressed = true;
+        const drop = this.weaponDrops.checkPickup(this.player.position);
+        if (drop) {
+          this.player.addPickedUpWeapon(drop.weaponType);
+          this.player.switchWeapon(drop.weaponType);
+          this.weaponDrops.remove(drop);
+          this.onWeaponPickup?.(drop.weaponType);
+        }
+      }
+    };
 
     this.pickups.setOnPickup((type) => {
       this.audio.playPickup(type === "ammo");
@@ -113,6 +132,10 @@ export class Engine {
         this.onMultiKill?.(mkCount);
       }
       this.onKill?.(kills, headshot);
+    };
+
+    this.enemyManager.onEnemyKilled = (pos, weaponType) => {
+      this.weaponDrops.drop(pos, weaponType);
     };
 
     this.enemyManager.onPlayerHit = (enemyPos: THREE.Vector3) => {
@@ -222,10 +245,12 @@ export class Engine {
     this.scene.add(new THREE.Mesh(new THREE.SphereGeometry(500, 48, 24), skyMat));
   }
 
-  setSensitivity(s: number) { this.player.setSensitivity(s); }
-  getSensitivity(): number  { return this.player.getSensitivity(); }
-  setVolume(v: number)      { this.audio.setVolume(v); }
-  getVolume(): number       { return this.audio.getVolume(); }
+  setSensitivity(s: number)      { this.player.setSensitivity(s); }
+  getSensitivity(): number       { return this.player.getSensitivity(); }
+  setScopedMultiplier(m: number) { this.player.setScopedMultiplier(m); }
+  getScopedMultiplier(): number  { return this.player.getScopedMultiplier(); }
+  setVolume(v: number)           { this.audio.setVolume(v); }
+  getVolume(): number            { return this.audio.getVolume(); }
 
   getMinimapData(): {
     px: number; pz: number; pyaw: number;
@@ -243,10 +268,12 @@ export class Engine {
     };
   }
 
-  getWeaponType():   string { return this.player.weaponType; }
-  getPrimaryType():  string { return this.player.primaryType; }
-  getWave():         number { return this.enemyManager.getWave(); }
-  getAliveEnemies(): number { return this.enemyManager.getAliveCount(); }
+  getWeaponType():   string       { return this.player.weaponType; }
+  getPrimaryType():  string       { return this.player.primaryType; }
+  getAllWeaponSlots(): string[]    { return this.player.getAllWeaponSlots(); }
+  getWave():         number       { return this.enemyManager.getWave(); }
+  getAliveEnemies(): number       { return this.enemyManager.getAliveCount(); }
+  hasNearbyDrop():   boolean      { return this.weaponDrops.hasNearby(this.player.position); }
 
   start() {
     this.enemyManager.spawn();
@@ -262,6 +289,7 @@ export class Engine {
     this.input.dispose();
     this.bulletTracer.dispose();
     this.pickups.dispose();
+    this.weaponDrops.dispose();
     this.audio.dispose();
     window.removeEventListener("resize", this.onResize);
     this.renderer.dispose();
@@ -298,9 +326,20 @@ export class Engine {
       this.audio.resume();
     }
 
+    if (!this.input.isDown("KeyE")) {
+      this.interactPressed = false;
+    }
+
     this.enemyManager.update(dt);
+    this.weaponDrops.update(dt, this.player.position);
     this.pickups.update(dt, this.player, this.audio);
     this.bulletTracer.update(dt);
+
+    const nowNearby = this.weaponDrops.hasNearby(this.player.position);
+    if (nowNearby !== this.nearbyDrop) {
+      this.nearbyDrop = nowNearby;
+      this.onNearbyDrop?.(nowNearby);
+    }
 
     if (this.player.isDead()) {
       this.onLocalPlayerDied?.();
